@@ -1,0 +1,13 @@
+[package]
+name = "breadnotes"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+hound = "3"
+rustfft = "6"
+libc = "0.2"
+libpulse-binding = "2"
+libpulse-simple-binding = "2"

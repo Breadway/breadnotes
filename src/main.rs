@@ -1,0 +1,86 @@
+//! breadnotes: turn the laptop's combo jack into a practice-friendly
+//! instrument input.
+//!
+//! The combo jack hears line-level sources as mono-on-left with a bias and
+//! a noise floor; this tool captures that input, denoises it with a measured
+//! stationary profile, routes it to the current output with low latency, and
+//! tracks pitch for learning feedback.
+
+mod analyze;
+mod audio;
+mod dsp;
+mod monitor;
+mod notes;
+mod pitch;
+mod profile;
+
+use anyhow::Result;
+use clap::{Parser, Subcommand};
+
+#[derive(Parser)]
+#[command(
+    name = "breadnotes",
+    about = "Practice-friendly instrument input from the headphone jack"
+)]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Route the jack input to an output with the denoise chain.
+    Monitor {
+        #[command(subcommand)]
+        action: MonitorAction,
+    },
+    /// Measure the quiet-input noise profile used by the monitor gate.
+    Profile {
+        /// Seconds of quiet input to record.
+        #[arg(long, default_value_t = 5)]
+        seconds: u64,
+    },
+    /// Print live note names as you play.
+    Notes,
+    /// Detect note events in a wav file (offline check of the detector).
+    Analyze { file: std::path::PathBuf },
+    /// Monitor worker. Not for manual use: spawned detached by `monitor on`.
+    #[command(hide = true, name = "__run")]
+    __Run {
+        /// Source node name, or `-` for the server default.
+        src: String,
+        /// Sink node name, or `-` for the server default.
+        sink: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum MonitorAction {
+    /// Start the background monitor (sink defaults to current output).
+    On { sink: Option<String> },
+    /// Stop the background monitor.
+    Off,
+    /// Show whether the monitor is running.
+    Status,
+    /// Stop, then start again.
+    Restart { sink: Option<String> },
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    match cli.cmd {
+        Command::Monitor { action } => match action {
+            MonitorAction::On { sink } => monitor::cmd_on(sink),
+            MonitorAction::Off => monitor::cmd_off(),
+            MonitorAction::Status => monitor::cmd_status(),
+            MonitorAction::Restart { sink } => {
+                monitor::cmd_off()?;
+                monitor::cmd_on(sink)
+            }
+        },
+        Command::Profile { seconds } => profile::cmd_profile(seconds),
+        Command::Notes => notes::cmd_notes(),
+        Command::Analyze { file } => analyze::cmd_analyze(&file),
+        Command::__Run { src, sink } => monitor::run_worker(&src, &sink),
+    }
+}
