@@ -13,6 +13,7 @@ mod monitor;
 mod notes;
 mod pitch;
 mod play;
+mod poly;
 mod profile;
 mod synth;
 
@@ -54,6 +55,11 @@ enum Command {
         input: std::path::PathBuf,
         output: std::path::PathBuf,
     },
+    /// Detect chord events in a wav file (polyphonic check).
+    Chords { file: std::path::PathBuf },
+    /// Debug tuning aid: top template scores for one frame.
+    #[command(hide = true)]
+    Scores { file: std::path::PathBuf, time: f64 },
     /// Monitor worker. Not for manual use: spawned detached by `monitor on`.
     #[command(hide = true, name = "__run")]
     __Run {
@@ -93,6 +99,8 @@ fn main() -> Result<()> {
         Command::Analyze { file } => analyze::cmd_analyze(&file),
         Command::Play { sink } => play::cmd_play(sink),
         Command::Render { input, output } => play::cmd_render(&input, &output),
+        Command::Chords { file } => analyze::cmd_chords(&file),
+        Command::Scores { file, time } => analyze::cmd_scores(&file, time),
         Command::__Run { src, sink } => monitor::run_worker(&src, &sink),
     }
 }

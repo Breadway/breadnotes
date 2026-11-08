@@ -12,17 +12,16 @@ use std::path::Path;
 use crate::audio::{self, Block, Player, Recorder};
 use crate::dsp::Biquad;
 use crate::pitch;
+use crate::poly::{self, PolyDetector};
 use crate::synth::Synth;
 
-const DET_FRAME: usize = pitch::YIN_FRAME; // 2048
+const DET_FRAME: usize = poly::POLY_FRAME; // 4096
 const DET_HOP: usize = 256;
 const SR: u32 = audio::RATE;
-/// Input at or above this rms opens a note (~-42 dBFS).
-const ON_RMS: f32 = 0.008;
-/// Sustained input below this rms ends the note (~-46 dBFS).
+/// Sustained input below this rms ends all notes (~-46 dBFS).
 const OFF_RMS: f32 = 0.005;
-/// Consecutive agreeing frames before a pitch fires.
-const STABLE_N: usize = 4;
+/// Consecutive agreeing matches before voices change.
+const STABLE_N: usize = 2;
 /// Hops below OFF_RMS before release.
 const SILENCE_HOPS: usize = 4;
 
@@ -33,26 +32,30 @@ fn velocity_from_rms(rms: f32) -> f32 {
 
 pub struct Trigger {
     pub time: f64,
-    pub midi: i32,
+    pub label: String,
+    pub midis: Vec<i32>,
     pub vel: f32,
     pub on: bool,
 }
 
-/// Block-wise audio -> synth driver. Feeds `input` (mono) through onset and
-/// pitch tracking, updates the synth, renders into `output` (mono, same
-/// length). Sample counter drives event timestamps.
+/// Block-wise audio -> synth driver. Each hop runs a chroma template match
+/// over the trailing window; stable matches voice the synth (chord pitch
+/// classes at their strongest octaves, singles at YIN-verified pitch) and
+/// silence releases everything. Sample counter drives event timestamps.
 pub struct Driver {
     hp: Biquad,
     ring: Vec<f32>,
+    poly: PolyDetector,
     synth: Synth,
     sample_rate: f32,
     total: u64,
-    pending: Option<i32>,
+    pending_name: Option<String>,
+    pending_pcs: Vec<u8>,
     stable: usize,
-    sounding: Option<i32>,
+    sounding: Vec<i32>,
+    sounding_name: String,
     silent_hops: usize,
     run_min_rms: f32,
-    attack_rms: f32,
     events: Vec<Trigger>,
 }
 
@@ -61,15 +64,17 @@ impl Driver {
         Self {
             hp: Biquad::highpass(75.0, 0.7071, sample_rate),
             ring: vec![0.0; DET_FRAME],
+            poly: PolyDetector::new(sample_rate),
             synth: Synth::new(sample_rate),
             sample_rate,
             total: 0,
-            pending: None,
+            pending_name: None,
+            pending_pcs: Vec::new(),
             stable: 0,
-            sounding: None,
+            sounding: Vec::new(),
+            sounding_name: String::new(),
             silent_hops: 0,
             run_min_rms: f32::MAX,
-            attack_rms: 0.0,
             events: Vec::new(),
         }
     }
@@ -78,40 +83,77 @@ impl Driver {
         std::mem::take(&mut self.events)
     }
 
-    fn fire_on(&mut self, midi: i32, vel: f32) {
-        if self.sounding == Some(midi) {
-            return;
-        }
-        if let Some(old) = self.sounding.take() {
-            self.synth.note_off(old);
-            self.events.push(Trigger {
-                time: self.total as f64 / self.sample_rate as f64,
-                midi: old,
-                vel: 0.0,
-                on: false,
-            });
-        }
-        self.synth.note_on(midi, vel);
-        self.events.push(Trigger {
-            time: self.total as f64 / self.sample_rate as f64,
-            midi,
-            vel,
-            on: true,
-        });
-        self.sounding = Some(midi);
+    fn time(&self) -> f64 {
+        self.total as f64 / self.sample_rate as f64
     }
 
-    fn fire_off(&mut self) {
-        if let Some(old) = self.sounding.take() {
-            self.synth.note_off(old);
-            self.events.push(Trigger {
-                time: self.total as f64 / self.sample_rate as f64,
-                midi: old,
-                vel: 0.0,
-                on: false,
-            });
+    /// Voice template pitch classes at their strongest octaves in the
+    /// current frame. Returns sorted midis.
+    fn voice_midis(&self, pcs: &[u8]) -> Vec<i32> {
+        let mag = self.poly.last_mag();
+        if mag.is_empty() {
+            return Vec::new();
         }
-        self.pending = None;
+        let peak = mag.iter().fold(0.0f32, |a, &b| a.max(b));
+        let bin_hz = self.sample_rate / poly::POLY_FRAME as f32;
+        let mut midis: Vec<i32> = Vec::new();
+        for &pc in pcs {
+            let mut best_midi = pc as i32 + 60;
+            let mut best_mag = 0.0f32;
+            for midi in (24..=96).filter(|m| m % 12 == pc as i32) {
+                let f = 440.0 * 2f32.powf((midi as f32 - 69.0) / 12.0);
+                let b = (f / bin_hz).round() as isize;
+                let mut m = 0.0f32;
+                for k in (b - 1)..=(b + 1) {
+                    if k >= 0 && (k as usize) < mag.len() {
+                        m = m.max(mag[k as usize]);
+                    }
+                }
+                if m > best_mag {
+                    best_mag = m;
+                    best_midi = midi;
+                }
+            }
+            if best_mag > peak * 0.02 {
+                midis.push(best_midi);
+            }
+        }
+        midis.sort_unstable();
+        midis.dedup();
+        midis.truncate(poly::MAX_NOTES);
+        midis
+    }
+
+    fn apply_set(&mut self, name: &str, midis: &[i32], vel: f32) {
+        if midis == self.sounding.as_slice() && name == self.sounding_name {
+            return;
+        }
+        for m in self.sounding.drain(..) {
+            self.synth.note_off(m);
+        }
+        let mut added = Vec::new();
+        for &m in midis {
+            self.synth.note_on(m, vel);
+            added.push(m);
+        }
+        self.events.push(Trigger {
+            time: self.time(),
+            label: name.to_string(),
+            midis: added.clone(),
+            vel,
+            on: !added.is_empty(),
+        });
+        self.sounding = added;
+        self.sounding_name = name.to_string();
+    }
+
+    fn all_off(&mut self) {
+        for m in self.sounding.drain(..) {
+            self.synth.note_off(m);
+        }
+        self.sounding_name.clear();
+        self.pending_name = None;
+        self.pending_pcs.clear();
         self.stable = 0;
     }
 
@@ -123,50 +165,44 @@ impl Driver {
         if rms < OFF_RMS {
             self.silent_hops += 1;
             if self.silent_hops >= SILENCE_HOPS {
-                self.fire_off();
+                self.all_off();
             }
             return;
         }
         self.silent_hops = 0;
 
-        let midi = if rms >= ON_RMS {
-            pitch::yin_pitch(&self.ring, SR).map(|f| pitch::freq_to_midi(f).round() as i32)
-        } else {
-            None
-        };
-        match (midi, self.pending) {
-            (Some(m), Some(p)) if m == p => {
-                self.stable += 1;
-                self.run_min_rms = self.run_min_rms.min(rms);
-                // Same pitch re-attacked: energy jump retriggers.
-                if rms > self.run_min_rms * 6.3 && self.stable >= STABLE_N {
-                    let vel = velocity_from_rms(rms);
-                    self.synth.note_on(m, vel);
-                    self.events.push(Trigger {
-                        time: self.total as f64 / self.sample_rate as f64,
-                        midi: m,
-                        vel,
-                        on: true,
-                    });
-                    self.sounding = Some(m);
+        let chroma = self.poly.frame_chroma(&self.ring);
+        let matched = poly::match_chroma(&chroma);
+        match matched {
+            Some((name, pcs, _)) => {
+                if self.pending_name.as_deref() == Some(name.as_str()) {
+                    self.stable += 1;
+                    self.run_min_rms = self.run_min_rms.min(rms);
+                    // Same chord re-attacked: energy jump retriggers.
+                    if rms > self.run_min_rms * 6.3 && self.stable >= STABLE_N {
+                        let vel = velocity_from_rms(rms);
+                        for &m in &self.sounding.clone() {
+                            self.synth.note_on(m, vel);
+                        }
+                        self.run_min_rms = rms;
+                    }
+                } else {
+                    self.pending_name = Some(name);
+                    self.pending_pcs = pcs;
+                    self.stable = 1;
                     self.run_min_rms = rms;
                 }
+                if self.stable >= STABLE_N {
+                    let vel = velocity_from_rms(rms);
+                    let midis = self.voice_midis(&self.pending_pcs.clone());
+                    let name = self.pending_name.clone().unwrap_or_default();
+                    self.apply_set(&name, &midis, vel);
+                }
             }
-            (Some(m), _) => {
-                self.pending = Some(m);
-                self.stable = 1;
-                self.run_min_rms = rms;
-                self.attack_rms = rms;
-            }
-            (None, _) => {
-                self.pending = None;
+            None => {
+                self.pending_name = None;
+                self.pending_pcs.clear();
                 self.stable = 0;
-            }
-        }
-        if self.stable >= STABLE_N {
-            if let Some(m) = self.pending {
-                let vel = velocity_from_rms(self.attack_rms.max(rms));
-                self.fire_on(m, vel);
             }
         }
     }
@@ -223,10 +259,12 @@ pub fn cmd_play(sink: Option<String>) -> Result<()> {
         driver.process(&mono_in, &mut mono_out);
         for t in driver.drain_events() {
             if t.on {
+                let notes: Vec<String> = t.midis.iter().map(|m| pitch::note_name(*m)).collect();
                 println!(
-                    "[{:>7.2}s] {} (vel {:.2})",
+                    "[{:>7.2}s] {} ({}) (vel {:.2})",
                     t.time,
-                    pitch::note_name(t.midi),
+                    t.label,
+                    notes.join(" "),
                     t.vel
                 );
             }
