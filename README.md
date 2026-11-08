@@ -18,6 +18,9 @@ breadnotes monitor restart     # off + on
 breadnotes profile [--seconds N]  # measure the quiet-input noise profile
 breadnotes notes               # live note names as you play (Ctrl-C stops)
 breadnotes analyze <file.wav>  # offline note detection check
+breadnotes play [sink]         # play the jack input through the built-in
+                               # synth instead of passthrough (stops monitor)
+breadnotes render <in.wav> <out.wav>  # offline resynthesis check
 ```
 
 The monitor resolves the sink at start time (explicit name or server
@@ -31,7 +34,10 @@ gate runs in bypass and says so in the log.
 - `dsp.rs` - biquads, STFT spectral gate, profile persistence, monitor chain
 - `pitch.rs` - YIN pitch tracking, note naming, energy segmentation
 - `monitor.rs` - daemon management + worker loop
-- `profile.rs` / `notes.rs` / `analyze.rs` - the three subcommands
+- `profile.rs` / `notes.rs` / `analyze.rs` - monitor support subcommands
+- `synth.rs` - polyphonic additive synth voices (fast attack, decaying
+  harmonics, release on note-off)
+- `play.rs` - live audio-triggered `play` driver + offline `render` twin
 
 ## Roadmap
 

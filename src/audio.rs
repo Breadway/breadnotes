@@ -84,6 +84,30 @@ impl Block {
     }
 }
 
+/// Load any wav hound understands and return mono f32 (left channel).
+pub fn load_mono_wav(path: &std::path::Path) -> Result<(Vec<f32>, u32)> {
+    let mut reader =
+        hound::WavReader::open(path).with_context(|| format!("reading {}", path.display()))?;
+    let spec = reader.spec();
+    let mono: Vec<f32> = match (spec.sample_format, spec.bits_per_sample) {
+        (hound::SampleFormat::Int, 16) => reader
+            .samples::<i16>()
+            .map(|s| s.map(|v| v as f32 / 32768.0))
+            .collect::<Result<Vec<_>, _>>()?,
+        (hound::SampleFormat::Int, 32) => reader
+            .samples::<i32>()
+            .map(|s| s.map(|v| v as f32 / 2_147_483_648.0))
+            .collect::<Result<Vec<_>, _>>()?,
+        (hound::SampleFormat::Float, 32) => {
+            reader.samples::<f32>().collect::<Result<Vec<_>, _>>()?
+        }
+        (fmt, bits) => anyhow::bail!("unsupported wav format: {fmt:?}/{bits}"),
+    };
+    let channels = spec.channels as usize;
+    let mono: Vec<f32> = mono.chunks(channels.max(1)).map(|ch| ch[0]).collect();
+    Ok((mono, spec.sample_rate))
+}
+
 pub struct Recorder {
     inner: Simple,
 }

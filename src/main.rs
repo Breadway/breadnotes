@@ -12,7 +12,9 @@ mod dsp;
 mod monitor;
 mod notes;
 mod pitch;
+mod play;
 mod profile;
+mod synth;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -44,6 +46,14 @@ enum Command {
     Notes,
     /// Detect note events in a wav file (offline check of the detector).
     Analyze { file: std::path::PathBuf },
+    /// Play the jack input through the built-in synth instead of passing
+    /// the keyboard's own audio through. Stops `monitor` first.
+    Play { sink: Option<String> },
+    /// Resynthesize a wav file offline (verifies the play driver).
+    Render {
+        input: std::path::PathBuf,
+        output: std::path::PathBuf,
+    },
     /// Monitor worker. Not for manual use: spawned detached by `monitor on`.
     #[command(hide = true, name = "__run")]
     __Run {
@@ -81,6 +91,8 @@ fn main() -> Result<()> {
         Command::Profile { seconds } => profile::cmd_profile(seconds),
         Command::Notes => notes::cmd_notes(),
         Command::Analyze { file } => analyze::cmd_analyze(&file),
+        Command::Play { sink } => play::cmd_play(sink),
+        Command::Render { input, output } => play::cmd_render(&input, &output),
         Command::__Run { src, sink } => monitor::run_worker(&src, &sink),
     }
 }
