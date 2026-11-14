@@ -269,3 +269,25 @@ pub fn run_worker(src: &str, sink: &str, gain_db: f32) -> Result<()> {
         play.write_block(&output)?;
     }
 }
+
+/// Offline verification: run the monitor chain over a wav file.
+/// Lets the gate/gain be measured without a live session.
+pub fn run_offline(input: &std::path::Path, output: &std::path::Path, gain_db: f32) -> Result<()> {
+    let (samples, sr) = crate::audio::load_mono_wav(input)?;
+    let profile = dsp::load_profile(&profile_path()).ok();
+    let mut chain = MonitorChain::new(profile, sr as f32, gain_db);
+    let out = chain.process_mono(&samples);
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate: sr,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    let mut w = hound::WavWriter::create(output, spec)?;
+    for &v in &out {
+        w.write_sample((v.clamp(-1.0, 1.0) * 32767.0) as i16)?;
+    }
+    w.finalize()?;
+    println!("wrote {} ({} samples, gain {gain_db:+.1} dB)", output.display(), out.len());
+    Ok(())
+}

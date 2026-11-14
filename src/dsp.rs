@@ -101,7 +101,12 @@ impl Biquad {
 
 pub const GATE_FFT_SIZE: usize = 2048;
 pub const GATE_HOP: usize = 1024;
-const MARGIN: f32 = 1.5; // noise profile headroom multiplier
+const MARGIN: f32 = 1.8; // over-subtraction factor on the noise estimate
+/// Local-background window for the spectral gate, in bins (~280 Hz each
+/// side at 2048/48 kHz).
+const GATE_BG_HALF: usize = 16;
+/// Bins immediately around the center excluded from its own background.
+const GATE_BG_EXCLUDE: usize = 2;
 const ATTACK_SMOOTH: f32 = 0.35; // gain smoothing when closing (fast)
 const RELEASE_SMOOTH: f32 = 0.05; // gain smoothing when opening (slow)
 
@@ -111,8 +116,12 @@ pub struct SpectralGate {
     n: usize,
     hop: usize,
     window: Vec<f32>,
-    /// Per-bin noise magnitude (len n/2+1). Empty = bypass (unity gains).
+    /// Measured profile from an earlier session. Not used for gating any
+    /// more (the gate reads the live background each frame); kept only so
+    /// status can report whether a calibration exists.
     profile: Vec<f32>,
+    /// Scratch: per-bin magnitude for the current frame.
+    bg: Vec<f32>,
     min_gain: f32,
     frame: Vec<f32>,
     ola: Vec<f32>,
@@ -144,6 +153,7 @@ impl SpectralGate {
             n,
             hop,
             window,
+            bg: vec![0.0; bins],
             profile,
             min_gain: 10f32.powf(-max_reduction_db / 20.0),
             frame: vec![0.0; n],
@@ -155,10 +165,9 @@ impl SpectralGate {
         }
     }
 
-    pub fn bypass() -> Self {
-        Self::new(Vec::new(), 20.0)
-    }
 
+    /// True when a measured profile exists. Informational only: the gate
+    /// adapts to the live noise floor, so a profile is never required.
     pub fn has_profile(&self) -> bool {
         !self.profile.is_empty()
     }
@@ -173,13 +182,45 @@ impl SpectralGate {
         }
         self.forward.process(&mut self.spectrum);
 
-        if !self.profile.is_empty() {
+        {
+            // Local background via box blur over the current frame, the
+            // same idea that makes chord detection noise-immune: noise is
+            // locally flat, partials are peaks. Subtracting the local
+            // background removes stationary noise at any level, instantly,
+            // with no profile and no convergence period.
+            let w = GATE_BG_HALF;
+            let ex = GATE_BG_EXCLUDE;
+            let mut scratch: Vec<f32> = Vec::with_capacity(2 * w + 4);
             for k in 0..bins {
-                let mag = self.spectrum[k].norm();
+                self.bg[k] = self.spectrum[k].norm();
+            }
+            for k in 0..bins {
+                // Background from the neighbourhood *excluding* the center:
+                // a peak's own main lobe would otherwise inflate its
+                // estimate and eat real tones (a pure sine lost 5.5 dB).
+                // Median, not mean: in a chord many neighbours are other
+                // partials, which drag a mean upward and suppress real
+                // notes. A median ignores them as outliers while still
+                // tracking the flat noise floor.
+                let lo1 = k.saturating_sub(w);
+                let hi1 = k.saturating_sub(ex);
+                let lo2 = (k + ex + 1).min(bins);
+                let hi2 = (k + w + 1).min(bins);
+                scratch.clear();
+                scratch.extend_from_slice(&self.bg[lo1..hi1]);
+                scratch.extend_from_slice(&self.bg[lo2..hi2]);
+                let local = if scratch.is_empty() {
+                    self.bg[k]
+                } else {
+                    let mid = scratch.len() / 2;
+                    scratch.select_nth_unstable_by(mid, |a, b| a.total_cmp(b));
+                    scratch[mid]
+                };
+                let mag = self.bg[k];
                 let target = if mag <= 1e-9 {
                     self.min_gain
                 } else {
-                    let raw = (mag - self.profile[k] * MARGIN) / mag;
+                    let raw = (mag - local * MARGIN) / mag;
                     raw.clamp(self.min_gain, 1.0)
                 };
                 let prev = self.gains[k];
@@ -373,6 +414,13 @@ pub struct MonitorChain {
     lp: Biquad,
     gate: SpectralGate,
     limiter: Limiter,
+    sample_rate: f32,
+    /// Broadband gate state: input envelope, tracked ambient floor, and the
+    /// applied VCA gain. Silence is muted outright rather than merely
+    /// spectral-subtracted, which is what makes rests actually quiet.
+    env: f32,
+    floor_env: f32,
+    vca: f32,
     /// Linear makeup gain applied after the gate. After, not before: the
     /// noise profile is measured in raw input units, so scaling earlier
     /// would invalidate it.
@@ -386,19 +434,32 @@ impl MonitorChain {
         Self {
             hp: Biquad::highpass(75.0, q, sample_rate),
             lp: Biquad::lowpass(18_000.0, q, sample_rate),
-            gate: match profile {
-                Some(p) => SpectralGate::new(p, 20.0),
-                None => SpectralGate::bypass(),
-            },
+            gate: SpectralGate::new(profile.unwrap_or_default(), 30.0),
             // 6 ms lookahead, 1 ms attack, 150 ms release, ceiling -1 dBFS.
             limiter: Limiter::new(sample_rate, 6.0, 1.0, 150.0, 0.891),
+            sample_rate,
             makeup: 10f32.powf(gain_db / 20.0),
             gain_db,
+            env: 0.0,
+            floor_env: 0.0,
+            vca: 0.0,
         }
     }
 
     pub fn gate_active(&self) -> bool {
         self.gate.has_profile()
+    }
+
+    /// Apply the monitor chain to a mono buffer (offline verification).
+    pub fn process_mono(&mut self, samples: &[f32]) -> Vec<f32> {
+        let mut stereo = vec![0.0f32; samples.len() * 2];
+        for (i, &s) in samples.iter().enumerate() {
+            stereo[2 * i] = s;
+            stereo[2 * i + 1] = s;
+        }
+        let mut out = vec![0.0f32; stereo.len()];
+        self.process_block(&stereo, &mut out);
+        out.chunks(2).map(|c| c[0]).collect()
     }
 
     pub fn gain_db(&self) -> f32 {
@@ -418,10 +479,48 @@ impl MonitorChain {
         }
         let mut gated = vec![0.0f32; frames];
         self.gate.process_into(&mono, &mut gated);
+        let sr: f32 = self.sample_rate;
+        // Slower envelope than a peak follower: noise peaks fluctuate by
+        // >10 dB frame to frame, so a fast envelope keeps tripping the gate
+        // open on static. 20 ms attack / 60 ms release tracks note energy
+        // while ignoring individual noise peaks.
+        let a_att = 1.0 - (-1.0 / (0.020 * sr)).exp();
+        let a_rel = 1.0 - (-1.0 / (0.060 * sr)).exp();
+        let f_down = 1.0 - (-1.0 / (0.100 * sr)).exp();
+        let f_up = 1.0 - (-1.0 / (20.0 * sr)).exp();
+        let g_open = 1.0 - (-1.0 / (0.005 * sr)).exp();
+        let g_close = 1.0 - (-1.0 / (0.150 * sr)).exp();
         for i in 0..frames {
-            let s = self.limiter.process(gated[i] * self.makeup);
-            output[2 * i] = s;
-            output[2 * i + 1] = s;
+            let s = gated[i];
+            // Peak envelope, then a slowly-tracked ambient floor. The gate
+            // opens only when the signal clears the floor by 6 dB.
+            let ax = s.abs();
+            if ax > self.env {
+                self.env += a_att * (ax - self.env);
+            } else {
+                self.env += a_rel * (ax - self.env);
+            }
+            if self.floor_env <= 0.0 {
+                self.floor_env = self.env;
+            } else if self.env < self.floor_env {
+                self.floor_env += f_down * (self.env - self.floor_env);
+            } else {
+                self.floor_env += f_up * (self.env - self.floor_env);
+            }
+            let target = if self.env > self.floor_env * 2.0 {
+                1.0
+            } else {
+                0.0
+            };
+            if target > self.vca {
+                self.vca += g_open * (target - self.vca);
+            } else {
+                self.vca += g_close * (target - self.vca);
+            }
+            let g = s * self.vca;
+            let out = self.limiter.process(g * self.makeup);
+            output[2 * i] = out;
+            output[2 * i + 1] = out;
         }
     }
 }

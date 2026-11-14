@@ -60,6 +60,14 @@ enum Command {
     /// Debug tuning aid: top template scores for one frame.
     #[command(hide = true)]
     Scores { file: std::path::PathBuf, time: f64 },
+    /// Offline monitor-chain check: wav in, processed wav out.
+    #[command(hide = true, name = "__mon")]
+    Mon {
+        input: std::path::PathBuf,
+        output: std::path::PathBuf,
+        #[arg(long, default_value_t = 12.0)]
+        gain: f32,
+    },
     /// Monitor worker. Not for manual use: spawned detached by `monitor on`.
     #[command(hide = true, name = "__run")]
     __Run {
@@ -112,6 +120,7 @@ fn main() -> Result<()> {
         Command::Render { input, output } => play::cmd_render(&input, &output),
         Command::Chords { file } => analyze::cmd_chords(&file),
         Command::Scores { file, time } => analyze::cmd_scores(&file, time),
+        Command::Mon { input, output, gain } => monitor::run_offline(&input, &output, gain),
         Command::__Run { src, sink, gain } => monitor::run_worker(&src, &sink, gain),
     }
 }
