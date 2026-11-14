@@ -75,14 +75,18 @@ pub struct Synth {
     voices: Vec<Voice>,
     max_voices: usize,
     sample_rate: f32,
+    /// Smoothed output gain. Voice count changes stepwise, so the gain is
+    /// slewed per sample; an instant gain step is itself an audible click.
+    gain: f32,
 }
 
 impl Synth {
     pub fn new(sample_rate: f32) -> Self {
         Self {
             voices: Vec::new(),
-            max_voices: 16,
+            max_voices: 24,
             sample_rate,
+            gain: 0.0,
         }
     }
 
@@ -94,15 +98,20 @@ impl Synth {
             }
         }
         if self.voices.len() >= self.max_voices {
-            // Steal the oldest voice.
-            if let Some(i) = self
+            // Steal a *released* voice only. Removing a sounding voice
+            // mid-render is an instant amplitude drop, i.e. a click.
+            let victim = self
                 .voices
                 .iter()
                 .enumerate()
+                .filter(|(_, v)| v.released_at.is_some())
                 .max_by_key(|(_, v)| v.age)
-                .map(|(i, _)| i)
-            {
-                self.voices.remove(i);
+                .map(|(i, _)| i);
+            match victim {
+                Some(i) => {
+                    self.voices.remove(i);
+                }
+                None => return, // all sounding: drop the new note, stay clean
             }
         }
         self.voices.push(Voice {
@@ -124,17 +133,28 @@ impl Synth {
         }
     }
 
-    /// Render `out.len()` mono frames, soft-clipped.
+    /// Render `out.len()` mono frames.
+    ///
+    /// Gain staging matters more than the oscillator here: raw voices sum to
+    /// 3-5x full scale for a four-note chord, and the old single tanh both
+    /// squashed the waveform (crest ~6 dB) and generated audible steps at
+    /// loud points. Instead the sum is scaled by 1/voice count (amplitude
+    /// preserving, so any chord peaks like one note) and that scale is
+    /// slewed over ~5 ms, then clamped only as a safety net.
     pub fn render(&mut self, out: &mut [f32]) {
         for s in out.iter_mut() {
             *s = 0.0;
         }
+        let active = self.voices.len().max(1) as f32;
         for v in self.voices.iter_mut() {
             v.render(out);
         }
         self.voices.retain(|v| !v.finished());
+        let target = 0.55 / active;
+        let k = 1.0 - (-1.0 / (0.005 * self.sample_rate)).exp();
         for s in out.iter_mut() {
-            *s = ((*s * 1.5).tanh() * 0.7).clamp(-0.949, 0.949);
+            self.gain += k * (target - self.gain);
+            *s = (*s * self.gain).clamp(-0.949, 0.949);
         }
     }
 }

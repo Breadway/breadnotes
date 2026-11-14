@@ -209,7 +209,13 @@ impl Driver {
                 if self.stable >= STABLE_N {
                     let vel = velocity_from_rms(rms);
                     let midis = self.voice_midis(&self.pending_pcs.clone());
-                    let name = self.pending_name.clone().unwrap_or_default();
+                    let mut name = self.pending_name.clone().unwrap_or_default();
+                    // Single notes: the spectral match names a template
+                    // octave, but the voiced note comes from YIN. Label the
+                    // note the user actually hears, not "G#4 (G#2)".
+                    if midis.len() == 1 {
+                        name = pitch::note_name(midis[0]);
+                    }
                     self.apply_set(&name, &midis, vel);
                 }
             }
