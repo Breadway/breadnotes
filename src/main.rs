@@ -67,31 +67,42 @@ enum Command {
         src: String,
         /// Sink node name, or `-` for the server default.
         sink: String,
+        /// Makeup gain in dB.
+        gain: f32,
     },
 }
 
 #[derive(Subcommand)]
 enum MonitorAction {
     /// Start the background monitor (sink defaults to current output).
-    On { sink: Option<String> },
+    On {
+        sink: Option<String>,
+        /// Makeup gain in dB applied after the noise gate.
+        #[arg(long, default_value_t = 12.0)]
+        gain: f32,
+    },
     /// Stop the background monitor.
     Off,
     /// Show whether the monitor is running.
     Status,
     /// Stop, then start again.
-    Restart { sink: Option<String> },
+    Restart {
+        sink: Option<String>,
+        #[arg(long, default_value_t = 12.0)]
+        gain: f32,
+    },
 }
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
         Command::Monitor { action } => match action {
-            MonitorAction::On { sink } => monitor::cmd_on(sink),
+            MonitorAction::On { sink, gain } => monitor::cmd_on(sink, gain),
             MonitorAction::Off => monitor::cmd_off(),
             MonitorAction::Status => monitor::cmd_status(),
-            MonitorAction::Restart { sink } => {
+            MonitorAction::Restart { sink, gain } => {
                 monitor::cmd_off()?;
-                monitor::cmd_on(sink)
+                monitor::cmd_on(sink, gain)
             }
         },
         Command::Profile { seconds } => profile::cmd_profile(seconds),
@@ -101,6 +112,6 @@ fn main() -> Result<()> {
         Command::Render { input, output } => play::cmd_render(&input, &output),
         Command::Chords { file } => analyze::cmd_chords(&file),
         Command::Scores { file, time } => analyze::cmd_scores(&file, time),
-        Command::__Run { src, sink } => monitor::run_worker(&src, &sink),
+        Command::__Run { src, sink, gain } => monitor::run_worker(&src, &sink, gain),
     }
 }

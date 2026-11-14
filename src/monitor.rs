@@ -150,7 +150,7 @@ fn resolve_src() -> Option<String> {
     }
 }
 
-pub fn cmd_on(sink: Option<String>) -> Result<()> {
+pub fn cmd_on(sink: Option<String>, gain_db: f32) -> Result<()> {
     if let Some(pid) = self_running() {
         println!("already running (pid {pid}). Use `monitor restart` to restart it.");
         return Ok(());
@@ -162,6 +162,7 @@ pub fn cmd_on(sink: Option<String>) -> Result<()> {
     let src = resolve_src();
     println!("input : {}", src.as_deref().unwrap_or("<default source>"));
     println!("output: {}", sink.as_deref().unwrap_or("<default sink>"));
+    println!("gain  : {gain_db:+.1} dB");
 
     let log = std::fs::OpenOptions::new()
         .create(true)
@@ -175,6 +176,7 @@ pub fn cmd_on(sink: Option<String>) -> Result<()> {
     cmd.arg("__run")
         .arg(src.as_deref().unwrap_or("-"))
         .arg(sink.as_deref().unwrap_or("-"))
+        .arg(format!("{gain_db}"))
         .stdin(Stdio::null())
         .stdout(log)
         .stderr(log_err);
@@ -193,7 +195,7 @@ pub fn cmd_on(sink: Option<String>) -> Result<()> {
     let mut meta = fs::File::create(meta_path()).context("writing metafile")?;
     writeln!(
         meta,
-        "src={}\nsnk={}",
+        "src={}\nsnk={}\ngain={gain_db:+.1} dB",
         src.as_deref().unwrap_or("-"),
         sink.as_deref().unwrap_or("-")
     )?;
@@ -240,7 +242,7 @@ pub fn cmd_status() -> Result<()> {
 }
 
 /// Worker body: capture -> DSP -> playback, in BLOCK-sized steps.
-pub fn run_worker(src: &str, sink: &str) -> Result<()> {
+pub fn run_worker(src: &str, sink: &str, gain_db: f32) -> Result<()> {
     let src_opt = if src == "-" { None } else { Some(src) };
     let sink_opt = if sink == "-" { None } else { Some(sink) };
     let rec = Recorder::open(src_opt)?;
@@ -249,14 +251,15 @@ pub fn run_worker(src: &str, sink: &str) -> Result<()> {
     if profile.is_none() {
         eprintln!("breadnotes: no noise profile, gate in bypass (run `breadnotes profile`)");
     }
-    let mut chain = MonitorChain::new(profile, audio::RATE as f32);
+    let mut chain = MonitorChain::new(profile, audio::RATE as f32, gain_db);
     eprintln!(
-        "breadnotes: worker up (gate {})",
+        "breadnotes: worker up (gate {}, gain {:.1} dB)",
         if chain.gate_active() {
             "active"
         } else {
             "bypass"
-        }
+        },
+        chain.gain_db()
     );
     let mut input = Block::zeroed();
     let mut output = Block::zeroed();

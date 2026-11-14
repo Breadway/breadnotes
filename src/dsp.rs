@@ -306,18 +306,82 @@ pub fn load_profile(path: &Path) -> Result<Vec<f32>> {
 }
 
 // ---------------------------------------------------------------------------
-// Full monitor chain: biquads -> gate -> limiter, mono in, stereo out.
+// Lookahead peak limiter.
+// ---------------------------------------------------------------------------
+
+/// Delays the signal by the lookahead window so gain reduction is already
+/// in place when a peak arrives. Without the delay a limiter has to react
+/// after the peak and clips or distorts it, which is why the old hard clamp
+/// had to sit at -0.45 dBFS to stay safe.
+pub struct Limiter {
+    delay: Vec<f32>,
+    pos: usize,
+    gain: f32,
+    attack: f32,
+    release: f32,
+    threshold: f32,
+}
+
+impl Limiter {
+    pub fn new(
+        sample_rate: f32,
+        lookahead_ms: f32,
+        attack_ms: f32,
+        release_ms: f32,
+        threshold: f32,
+    ) -> Self {
+        let n = ((sample_rate * lookahead_ms / 1000.0) as usize).max(1);
+        Self {
+            delay: vec![0.0; n],
+            pos: 0,
+            gain: 1.0,
+            attack: 1.0 - (-1.0 / (attack_ms.max(0.01) * 0.001 * sample_rate)).exp(),
+            release: 1.0 - (-1.0 / (release_ms.max(1.0) * 0.001 * sample_rate)).exp(),
+            threshold,
+        }
+    }
+
+    #[inline]
+    pub fn process(&mut self, x: f32) -> f32 {
+        let delayed = self.delay[self.pos];
+        self.delay[self.pos] = x;
+        self.pos += 1;
+        if self.pos >= self.delay.len() {
+            self.pos = 0;
+        }
+        let peak = x.abs();
+        let target = if peak > self.threshold {
+            self.threshold / peak
+        } else {
+            1.0
+        };
+        if target < self.gain {
+            self.gain += self.attack * (target - self.gain);
+        } else {
+            self.gain += self.release * (target - self.gain);
+        }
+        delayed * self.gain
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Full monitor chain: biquads -> gate -> makeup -> limiter, mono in, stereo out.
 // ---------------------------------------------------------------------------
 
 pub struct MonitorChain {
     hp: Biquad,
     lp: Biquad,
     gate: SpectralGate,
-    sample_rate: f32,
+    limiter: Limiter,
+    /// Linear makeup gain applied after the gate. After, not before: the
+    /// noise profile is measured in raw input units, so scaling earlier
+    /// would invalidate it.
+    makeup: f32,
+    gain_db: f32,
 }
 
 impl MonitorChain {
-    pub fn new(profile: Option<Vec<f32>>, sample_rate: f32) -> Self {
+    pub fn new(profile: Option<Vec<f32>>, sample_rate: f32, gain_db: f32) -> Self {
         let q = 0.7071;
         Self {
             hp: Biquad::highpass(75.0, q, sample_rate),
@@ -326,12 +390,19 @@ impl MonitorChain {
                 Some(p) => SpectralGate::new(p, 20.0),
                 None => SpectralGate::bypass(),
             },
-            sample_rate,
+            // 6 ms lookahead, 1 ms attack, 150 ms release, ceiling -1 dBFS.
+            limiter: Limiter::new(sample_rate, 6.0, 1.0, 150.0, 0.891),
+            makeup: 10f32.powf(gain_db / 20.0),
+            gain_db,
         }
     }
 
     pub fn gate_active(&self) -> bool {
         self.gate.has_profile()
+    }
+
+    pub fn gain_db(&self) -> f32 {
+        self.gain_db
     }
 
     /// `input`: interleaved stereo, left channel is the signal.
@@ -348,11 +419,9 @@ impl MonitorChain {
         let mut gated = vec![0.0f32; frames];
         self.gate.process_into(&mono, &mut gated);
         for i in 0..frames {
-            // Simple lookahead-free limiter: hard clamp at 0.949.
-            let s = gated[i].clamp(-0.949, 0.949);
+            let s = self.limiter.process(gated[i] * self.makeup);
             output[2 * i] = s;
             output[2 * i + 1] = s;
         }
-        let _ = self.sample_rate;
     }
 }
