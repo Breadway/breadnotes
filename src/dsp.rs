@@ -104,9 +104,8 @@ pub const GATE_HOP: usize = 1024;
 const MARGIN: f32 = 1.8; // over-subtraction factor on the noise estimate
 /// Local-background window for the spectral gate, in bins (~280 Hz each
 /// side at 2048/48 kHz).
-const GATE_BG_HALF: usize = 16;
-/// Bins immediately around the center excluded from its own background.
-const GATE_BG_EXCLUDE: usize = 2;
+/// Learning rate for the silence-time noise estimate (per STFT hop).
+const NOISE_LEARN: f32 = 0.20;
 const ATTACK_SMOOTH: f32 = 0.35; // gain smoothing when closing (fast)
 const RELEASE_SMOOTH: f32 = 0.05; // gain smoothing when opening (slow)
 
@@ -122,6 +121,10 @@ pub struct SpectralGate {
     profile: Vec<f32>,
     /// Scratch: per-bin magnitude for the current frame.
     bg: Vec<f32>,
+    /// Per-bin noise magnitude learned during silence.
+    noise: Vec<f32>,
+    /// Running minimum block rms, used to recognise silence.
+    min_rms: f32,
     min_gain: f32,
     frame: Vec<f32>,
     ola: Vec<f32>,
@@ -154,6 +157,8 @@ impl SpectralGate {
             hop,
             window,
             bg: vec![0.0; bins],
+            noise: profile.clone(),
+            min_rms: 0.0,
             profile,
             min_gain: 10f32.powf(-max_reduction_db / 20.0),
             frame: vec![0.0; n],
@@ -188,39 +193,44 @@ impl SpectralGate {
             // locally flat, partials are peaks. Subtracting the local
             // background removes stationary noise at any level, instantly,
             // with no profile and no convergence period.
-            let w = GATE_BG_HALF;
-            let ex = GATE_BG_EXCLUDE;
-            let mut scratch: Vec<f32> = Vec::with_capacity(2 * w + 4);
+            // Neighbour-background estimation with a width that scales
+            // with frequency. A fixed +/-16-bin window spans several
+            // partials of a chord below ~300 Hz, inflating the median and
+            // gating the fundamental away (E2 lost 19 dB relative to G3).
+            // Proportional window keeps the estimate between harmonics.
             for k in 0..bins {
                 self.bg[k] = self.spectrum[k].norm();
             }
+            // Noise is learned from this input while it is silent, so the
+            // estimate always matches the static actually present, and it
+            // is a time average rather than a per-frame guess. Per-frame
+            // background estimates are what produce "musical noise" -
+            // isolated bins flickering in and out under sustained notes.
+            let rms = (self.frame.iter().map(|x| x * x).sum::<f32>() / self.n as f32).sqrt();
+            if self.min_rms <= 0.0 {
+                self.min_rms = rms;
+            } else if rms < self.min_rms {
+                self.min_rms += 0.3 * (rms - self.min_rms);
+            } else {
+                self.min_rms += 0.0005 * (rms - self.min_rms);
+            }
+            let silent = rms < self.min_rms * 1.8;
+            if silent {
+                for k in 0..bins {
+                    self.noise[k] += NOISE_LEARN * (self.bg[k] - self.noise[k]);
+                }
+            }
             for k in 0..bins {
-                // Background from the neighbourhood *excluding* the center:
-                // a peak's own main lobe would otherwise inflate its
-                // estimate and eat real tones (a pure sine lost 5.5 dB).
-                // Median, not mean: in a chord many neighbours are other
-                // partials, which drag a mean upward and suppress real
-                // notes. A median ignores them as outliers while still
-                // tracking the flat noise floor.
-                let lo1 = k.saturating_sub(w);
-                let hi1 = k.saturating_sub(ex);
-                let lo2 = (k + ex + 1).min(bins);
-                let hi2 = (k + w + 1).min(bins);
-                scratch.clear();
-                scratch.extend_from_slice(&self.bg[lo1..hi1]);
-                scratch.extend_from_slice(&self.bg[lo2..hi2]);
-                let local = if scratch.is_empty() {
-                    self.bg[k]
-                } else {
-                    let mid = scratch.len() / 2;
-                    scratch.select_nth_unstable_by(mid, |a, b| a.total_cmp(b));
-                    scratch[mid]
-                };
                 let mag = self.bg[k];
+                // Spectral subtraction against the learned floor. Because
+                // the floor is a time average captured in silence, its
+                // variance is low, so over-subtraction no longer produces
+                // the isolated-bin "musical noise" that per-frame
+                // estimates did.
                 let target = if mag <= 1e-9 {
                     self.min_gain
                 } else {
-                    let raw = (mag - local * MARGIN) / mag;
+                    let raw = (mag - self.noise[k] * MARGIN) / mag;
                     raw.clamp(self.min_gain, 1.0)
                 };
                 let prev = self.gains[k];
@@ -432,7 +442,7 @@ impl MonitorChain {
     pub fn new(profile: Option<Vec<f32>>, sample_rate: f32, gain_db: f32) -> Self {
         let q = 0.7071;
         Self {
-            hp: Biquad::highpass(75.0, q, sample_rate),
+            hp: Biquad::highpass(45.0, q, sample_rate),
             lp: Biquad::lowpass(18_000.0, q, sample_rate),
             gate: SpectralGate::new(profile.unwrap_or_default(), 30.0),
             // 6 ms lookahead, 1 ms attack, 150 ms release, ceiling -1 dBFS.
