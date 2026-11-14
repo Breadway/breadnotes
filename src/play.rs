@@ -56,6 +56,7 @@ pub struct Driver {
     sounding_name: String,
     silent_hops: usize,
     run_min_rms: f32,
+    noise_rms: f32,
     events: Vec<Trigger>,
 }
 
@@ -75,6 +76,7 @@ impl Driver {
             sounding_name: String::new(),
             silent_hops: 0,
             run_min_rms: f32::MAX,
+            noise_rms: 0.0,
             events: Vec::new(),
         }
     }
@@ -162,7 +164,19 @@ impl Driver {
         self.ring[DET_FRAME - DET_HOP..].copy_from_slice(hop);
         let rms = (self.ring.iter().map(|x| x * x).sum::<f32>() / DET_FRAME as f32).sqrt();
 
-        if rms < OFF_RMS {
+        // Track the ambient floor (fast down, slow up) so silence is judged
+        // against the noise actually present, not a fixed level. Chords need
+        // a clear margin above it; without this, colored noise matches into
+        // phantom chords during rests.
+        if self.noise_rms <= 0.0 {
+            self.noise_rms = rms.max(1e-6);
+        } else if rms < self.noise_rms {
+            self.noise_rms = 0.7 * self.noise_rms + 0.3 * rms;
+        } else {
+            self.noise_rms += 0.0005 * (rms - self.noise_rms);
+        }
+
+        if rms < OFF_RMS || rms < self.noise_rms * 1.8 {
             self.silent_hops += 1;
             if self.silent_hops >= SILENCE_HOPS {
                 self.all_off();

@@ -35,6 +35,8 @@ pub struct PolyDetector {
     window: Vec<f32>,
     spectrum: Vec<Complex32>,
     mag: Vec<f32>,
+    /// Magnitude with the local background subtracted (see `background`).
+    clean: Vec<f32>,
     white: Vec<f32>,
     /// Spectral peak of the current frame (for absolute support gating).
     peak: f32,
@@ -58,20 +60,20 @@ impl PolyDetector {
             window,
             spectrum: vec![Complex32::new(0.0, 0.0); n],
             mag: vec![0.0; n / 2 + 1],
+            clean: vec![0.0; n / 2 + 1],
             white: vec![0.0; n / 2 + 1],
             peak: 0.0,
             sample_rate,
         }
     }
 
-    fn bin(&self, freq: f32) -> f32 {
-        freq * self.n as f32 / self.sample_rate
-    }
-
-    /// Pitch-class energy vector for one frame: raw magnitude-squared
-    /// folded into 12 semitone classes, 55 Hz..5 kHz. Same conditions
-    /// NOTE_PROFILE was measured under (no whitening, no cleaning).
-    /// Octave voicing reads `last_mag` from the same transform.
+    /// Pitch-class energy for one frame, noise-immune by construction.
+    ///
+    /// Noise is broadband and locally flat; partials are peaks. Each bin is
+    /// compared against its own local background (box blur over +/-25 bins)
+    /// and only bins standing clear of it contribute. That rejects noise at
+    /// any level without a measured profile, a calibration step, or any
+    /// adaptation lag — the reference is recomputed every frame.
     pub fn frame_chroma(&mut self, frame: &[f32]) -> [f32; 12] {
         assert_eq!(frame.len(), self.n);
         for i in 0..self.n {
@@ -81,23 +83,51 @@ impl PolyDetector {
         for k in 0..=self.n / 2 {
             self.mag[k] = self.spectrum[k].norm();
         }
+        self.background();
         let mut chroma = [0.0f32; 12];
         for k in 1..=self.n / 2 {
             let f = k as f32 * self.sample_rate / self.n as f32;
             if !(55.0..=5000.0).contains(&f) {
                 continue;
             }
+            // Peak-only: keep bins at least ~10 dB above local background.
+            let clean = self.clean[k];
+            if clean <= 0.0 {
+                continue;
+            }
             let pc = (12.0 * (f / 440.0).log2()).round() as i32 + 9;
             let pc = pc.rem_euclid(12) as usize;
-            let m = self.mag[k];
-            chroma[pc] += m * m;
+            chroma[pc] += clean * clean;
         }
         chroma
     }
 
-    /// Magnitude spectrum from the most recent `frame_chroma` call.
+    /// Noise-suppressed magnitude from the most recent `frame_chroma` call.
     pub fn last_mag(&self) -> &[f32] {
-        &self.mag
+        &self.clean
+    }
+
+    /// Per-bin local background estimate and the suppressed magnitude.
+    fn background(&mut self) {
+        let bins = self.n / 2 + 1;
+        let w = WHITE_HALF;
+        let mut prefix = vec![0.0f32; bins + 1];
+        for k in 0..bins {
+            prefix[k + 1] = prefix[k] + self.mag[k];
+        }
+        for k in 0..bins {
+            let lo = k.saturating_sub(w);
+            let hi = (k + w + 1).min(bins);
+            let bg = (prefix[hi] - prefix[lo]) / (hi - lo) as f32;
+            // Subtract the local floor; a peak 10 dB clear survives at 69%
+            // of its height, noise averages to zero.
+            let excess = self.mag[k] - 3.0 * bg;
+            self.clean[k] = if excess > 0.0 { excess } else { 0.0 };
+        }
+    }
+
+    fn bin(&self, freq: f32) -> f32 {
+        freq * self.n as f32 / self.sample_rate
     }
 
     fn whiten(&mut self) {
@@ -236,11 +266,15 @@ pub(crate) fn match_chroma(chroma: &[f32; 12]) -> Option<(String, Vec<u8>, f32)>
         return None;
     }
     let cn: Vec<f32> = chroma.iter().map(|x| x / norm).collect();
-    let mut best: Option<(f32, String, Vec<u8>)> = None;
+    // Noise spreads energy across all twelve classes; a real chord puts
+    // most of it in its own template classes. Without this, a noise-only
+    // run still cosines decently onto some random triad.
+    let total: f32 = chroma.iter().sum();
+    let mut best: Option<(f32, String, Vec<u8>, f32)> = None;
     let consider =
-        |score: f32, name: String, pcs: Vec<u8>, best: &mut Option<(f32, String, Vec<u8>)>| {
-            if best.as_ref().map(|(s, _, _)| score > *s).unwrap_or(true) {
-                *best = Some((score, name, pcs));
+        |score: f32, name: String, pcs: Vec<u8>, best: &mut Option<(f32, String, Vec<u8>, f32)>| {
+            if best.as_ref().map(|(s, _, _, _)| score > *s).unwrap_or(true) {
+                *best = Some((score, name, pcs, 0.0));
             }
         };
     for root in 0..12u8 {
@@ -269,11 +303,20 @@ pub(crate) fn match_chroma(chroma: &[f32; 12]) -> Option<(String, Vec<u8>, f32)>
             );
         }
     }
-    best.map(|(s, name, pcs)| {
-        if s >= 0.85 {
-            Some((name, pcs, s))
+    best.map(|(s, name, pcs, _)| {
+        if s < 0.85 {
+            return None;
+        }
+        let in_template: f32 = pcs.iter().map(|pc| chroma[*pc as usize]).sum();
+        let share = if total > 0.0 {
+            in_template / total
         } else {
+            0.0
+        };
+        if share < 0.55 {
             None
+        } else {
+            Some((name, pcs, s))
         }
     })
     .flatten()
@@ -308,9 +351,9 @@ pub fn segment_chords(
     let samples: Vec<f32> = samples.iter().map(|&x| hp.process(x)).collect();
     let samples = &samples[..];
     let sr = sample_rate as f64;
-    // Per-frame energy + chroma.
+    // Per-frame energy only; chroma is computed per run below so the
+    // noise-suppressed spectrum and the chroma come from one transform.
     let mut frame_rms: Vec<f32> = Vec::new();
-    let mut frame_chroma: Vec<[f32; 12]> = Vec::new();
     let mut det = PolyDetector::new(sample_rate as f32);
     let mut pos = 0;
     while pos + POLY_FRAME <= samples.len() {
@@ -319,14 +362,18 @@ pub fn segment_chords(
             s += (x as f64) * (x as f64);
         }
         frame_rms.push((s / POLY_FRAME as f64).sqrt() as f32);
-        frame_chroma.push(det.frame_chroma(&samples[pos..pos + POLY_FRAME]));
         pos += hop;
     }
     if frame_rms.is_empty() {
         return Vec::new();
     }
-    let peak = frame_rms.iter().fold(0.0f32, |a, &b| a.max(b));
-    let gate = peak * 10f32.powf(-25.0 / 20.0);
+    // Silence is judged against the recording's own noise floor, not the
+    // peak: with a noisy input the gaps never reach a peak-relative gate,
+    // which would merge every chord into one blob.
+    let mut sorted_rms: Vec<f32> = frame_rms.clone();
+    sorted_rms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let noise_floor = sorted_rms[sorted_rms.len() / 10].max(1e-6);
+    let gate = (noise_floor * 1.35).max(0.0005);
     // Energy runs (gap-bridged): timing comes from energy, identity from
     // the average chroma. Ghosts flicker frame to frame; sustained pitch
     // classes do not.
@@ -379,10 +426,9 @@ pub fn segment_chords(
         runs.push(r);
     }
     // Per run: average chroma, match, voice octaves from average spectrum.
-    // Absolute level gate: skip runs that never leave the noise floor,
-    // whose chroma matches random templates (e.g. silence ~= "F# 7").
-    // Notes here peak around -26 dBFS; the floor sits near -46 dBFS.
-    const RUN_FLOOR: f32 = 0.0126; // -38 dBFS
+    // Relative noise gate: skip runs that never rise meaningfully above the
+    // recording's own floor. At low SNR the residual noise is colored and
+    // clusters into a few pitch classes, which can still cosine-match.
     let mut events = Vec::new();
     for (s, e) in runs {
         let t0 = s as f64 * hop as f64 / sr;
@@ -393,27 +439,24 @@ pub fn segment_chords(
         let run_peak_rms = frame_rms[s..=e.min(frame_rms.len() - 1)]
             .iter()
             .fold(0.0f32, |a, &b| a.max(b));
-        if run_peak_rms < RUN_FLOOR {
+        if run_peak_rms < noise_floor * 1.8 {
             continue;
         }
         let mut avg = [0.0f32; 12];
         let mut mag_avg = vec![0.0f32; POLY_FRAME / 2 + 1];
         let mut n = 0u32;
-        // Recompute average magnitude spectrum over the run for voicing.
-        for i in s..=e.min(frame_chroma.len().saturating_sub(1)) {
-            for (a, b) in avg.iter_mut().zip(frame_chroma[i].iter()) {
-                *a += *b;
-            }
+        // Average the noise-suppressed spectrum over the run: the same
+        // `clean` magnitudes the chroma came from, so voicing and identity
+        // agree and neither is biased by the noise floor.
+        for i in s..=e.min(frame_rms.len().saturating_sub(1)) {
             let off = i * hop;
             if off + POLY_FRAME <= samples.len() {
-                let mut buf = vec![rustfft::num_complex::Complex32::new(0.0, 0.0); POLY_FRAME];
-                for (j, c) in buf.iter_mut().enumerate() {
-                    *c =
-                        rustfft::num_complex::Complex32::new(samples[off + j] * det.window[j], 0.0);
+                let c = det.frame_chroma(&samples[off..off + POLY_FRAME]);
+                for (a, b) in avg.iter_mut().zip(c.iter()) {
+                    *a += *b;
                 }
-                det.forward.process(&mut buf);
-                for (k, m) in mag_avg.iter_mut().enumerate() {
-                    *m += buf[k].norm();
+                for (m, &v) in mag_avg.iter_mut().zip(det.last_mag()) {
+                    *m += v;
                 }
                 n += 1;
             }
@@ -430,6 +473,9 @@ pub fn segment_chords(
         let (name, pcs, _score) = match match_chroma(&avg) {
             Some(m) => m,
             None => {
+                if std::env::var_os("BREADNOTES_DEBUG").is_some() {
+                    eprintln!("run {t0:.2}-{t1:.2}s: no match (peak rms {run_peak_rms:.4}, floor {noise_floor:.4})");
+                }
                 continue;
             }
         };
