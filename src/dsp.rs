@@ -101,11 +101,15 @@ impl Biquad {
 
 pub const GATE_FFT_SIZE: usize = 2048;
 pub const GATE_HOP: usize = 1024;
-const MARGIN: f32 = 1.8; // over-subtraction factor on the noise estimate
+const MARGIN: f32 = 1.2; // over-subtraction factor on the noise estimate
 /// Local-background window for the spectral gate, in bins (~280 Hz each
 /// side at 2048/48 kHz).
 /// Learning rate for the silence-time noise estimate (per STFT hop).
-const NOISE_LEARN: f32 = 0.20;
+const NOISE_LEARN: f32 = 0.10;
+/// Decision-directed smoothing (~1 s at 21 ms per hop).
+const DD_ALPHA: f32 = 0.98;
+/// Consecutive silent frames required before the estimate is updated.
+const SILENT_FRAMES: usize = 6;
 const ATTACK_SMOOTH: f32 = 0.35; // gain smoothing when closing (fast)
 const RELEASE_SMOOTH: f32 = 0.05; // gain smoothing when opening (slow)
 
@@ -123,8 +127,14 @@ pub struct SpectralGate {
     bg: Vec<f32>,
     /// Per-bin noise magnitude learned during silence.
     noise: Vec<f32>,
+    /// Decision-directed SNR state: previous gain^2 and previous
+    /// a posteriori SNR, per bin.
+    prev_gain2: Vec<f32>,
+    prev_gamma: Vec<f32>,
     /// Running minimum block rms, used to recognise silence.
     min_rms: f32,
+    /// Consecutive silent frames; learning waits for a settled floor.
+    silent_run: usize,
     min_gain: f32,
     frame: Vec<f32>,
     ola: Vec<f32>,
@@ -158,7 +168,10 @@ impl SpectralGate {
             window,
             bg: vec![0.0; bins],
             noise: profile.clone(),
+            prev_gain2: vec![0.0; bins],
+            prev_gamma: vec![1.0; bins],
             min_rms: 0.0,
+            silent_run: 0,
             profile,
             min_gain: 10f32.powf(-max_reduction_db / 20.0),
             frame: vec![0.0; n],
@@ -214,25 +227,39 @@ impl SpectralGate {
             } else {
                 self.min_rms += 0.0005 * (rms - self.min_rms);
             }
-            let silent = rms < self.min_rms * 1.8;
+            // Learn only after sustained silence, and never let a loud bin
+            // be absorbed. A momentary dip inside a held note used to be
+            // classified as silence, the note was averaged into the noise
+            // estimate, and subsequent frames subtracted it - audible as
+            // the sound dropping out by 30+ dB mid-note.
+            let silent = self.min_rms > 0.0 && rms < self.min_rms * 1.25;
             if silent {
+                self.silent_run += 1;
+            } else {
+                self.silent_run = 0;
+            }
+            if self.silent_run >= SILENT_FRAMES {
                 for k in 0..bins {
-                    self.noise[k] += NOISE_LEARN * (self.bg[k] - self.noise[k]);
+                    if self.bg[k] < self.noise[k] * 2.0 {
+                        self.noise[k] += NOISE_LEARN * (self.bg[k] - self.noise[k]);
+                    }
                 }
             }
             for k in 0..bins {
                 let mag = self.bg[k];
-                // Spectral subtraction against the learned floor. Because
-                // the floor is a time average captured in silence, its
-                // variance is low, so over-subtraction no longer produces
-                // the isolated-bin "musical noise" that per-frame
-                // estimates did.
-                let target = if mag <= 1e-9 {
-                    self.min_gain
-                } else {
-                    let raw = (mag - self.noise[k] * MARGIN) / mag;
-                    raw.clamp(self.min_gain, 1.0)
-                };
+                // Decision-directed Wiener gain (Ephraim-Malah). The a
+                // priori SNR blends the previous frame's gain with the
+                // current observation, which suppresses stationary noise
+                // strongly while avoiding the isolated-bin flicker that
+                // plain subtraction produces and the shallow reduction a
+                // plain Wiener gives at these over-subtraction factors.
+                let floor = self.noise[k] * MARGIN + 1e-12;
+                let gamma = (mag * mag) / (floor * floor);
+                let xi = DD_ALPHA * self.prev_gain2[k] * self.prev_gamma[k]
+                    + (1.0 - DD_ALPHA) * (gamma - 1.0).max(0.0);
+                let target = (xi / (1.0 + xi)).clamp(self.min_gain, 1.0);
+                self.prev_gain2[k] = target * target;
+                self.prev_gamma[k] = gamma;
                 let prev = self.gains[k];
                 let smooth = if target < prev {
                     ATTACK_SMOOTH
@@ -444,7 +471,7 @@ impl MonitorChain {
         Self {
             hp: Biquad::highpass(45.0, q, sample_rate),
             lp: Biquad::lowpass(18_000.0, q, sample_rate),
-            gate: SpectralGate::new(profile.unwrap_or_default(), 30.0),
+            gate: SpectralGate::new(profile.unwrap_or_default(), 24.0),
             // 6 ms lookahead, 1 ms attack, 150 ms release, ceiling -1 dBFS.
             limiter: Limiter::new(sample_rate, 6.0, 1.0, 150.0, 0.891),
             sample_rate,
