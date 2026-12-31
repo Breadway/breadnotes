@@ -45,3 +45,9 @@ gate runs in bypass and says so in the log.
 - chord roots (dominant pitch already works; true polyphony is a project)
 - metronome + session logging
 - global quantum option for the latency obsessed
+
+## License
+
+The project is licensed under the MIT License; see [LICENSE](LICENSE).
+
+Third-party components and their licences are listed in [THIRD_PARTY.md](THIRD_PARTY.md).
